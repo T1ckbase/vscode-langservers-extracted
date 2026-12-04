@@ -9,7 +9,7 @@ updates:
         patterns:
           - '*'
 
-  - package-ecosystem: 'bun'
+  - package-ecosystem: 'npm'
     directory: '/'
     schedule:
       interval: 'monthly'

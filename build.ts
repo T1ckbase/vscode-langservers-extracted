@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { format } from 'oxfmt';
+import ts from 'typescript';
 
 interface Upstream {
   vscode: { version: string; commit: string };
@@ -16,7 +17,36 @@ function patch(code: string, pattern: RegExp, replacement: string): string {
   return code.replace(pattern, replacement);
 }
 
-if (Bun.argv.includes('--update')) {
+function scanImports(fileName: string, code: string): Set<string> {
+  const sourceFile = ts.createSourceFile(fileName, code, ts.ScriptTarget.Latest, false, ts.ScriptKind.JS);
+  const imports = new Set<string>();
+
+  function visit(node: ts.Node) {
+    if (
+      (ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) &&
+      node.moduleSpecifier &&
+      ts.isStringLiteral(node.moduleSpecifier)
+    ) {
+      imports.add(node.moduleSpecifier.text);
+    } else if (ts.isCallExpression(node)) {
+      const expr = node.expression;
+      const isDynamicImport = expr.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(expr) && expr.text === 'require';
+      const isMetaResolve =
+        ts.isPropertyAccessExpression(expr) && expr.name.text === 'resolve' && ts.isMetaProperty(expr.expression);
+      const firstArg = node.arguments[0];
+      if ((isDynamicImport || isRequire || isMetaResolve) && firstArg && ts.isStringLiteral(firstArg)) {
+        imports.add(firstArg.text);
+      }
+    }
+    ts.forEachChild(node, visit);
+  }
+
+  visit(sourceFile);
+  return imports;
+}
+
+if (process.argv.includes('--update')) {
   console.log('Checking upstream versions...');
 
   const [vscodeRes, eslintRes] = await Promise.all([
@@ -36,7 +66,7 @@ if (Bun.argv.includes('--update')) {
   )?.version;
   if (!latestESLint) throw new Error('No stable ESLint version found');
 
-  const upstream = (await Bun.file('./upstream.json').json()) as Upstream;
+  const upstream = JSON.parse(await fs.readFile('./upstream.json', 'utf8')) as Upstream;
   const vscodeUpdated =
     upstream.vscode.version !== vscodeData.productVersion || upstream.vscode.commit !== vscodeData.version;
   const eslintUpdated = upstream['vscode-eslint'] !== latestESLint;
@@ -58,11 +88,11 @@ if (Bun.argv.includes('--update')) {
   if (errors.length !== 0)
     throw new Error(`Failed to format upstream.json: ${errors.map((e) => e.message).join(', ')}`);
 
-  await Bun.write('./upstream.json', code);
+  await fs.writeFile('./upstream.json', code);
   console.log('Updated upstream.json with latest versions');
 }
 
-const upstream = (await Bun.file('./upstream.json').json()) as Upstream;
+const upstream = JSON.parse(await fs.readFile('./upstream.json', 'utf8')) as Upstream;
 
 await fs.rm('dist', { recursive: true, force: true });
 await fs.mkdir('dist', { recursive: true });
@@ -75,7 +105,7 @@ for (const lang of ['css', 'html', 'json']) {
   const url = `https://main.vscode-cdn.net/stable/${upstream.vscode.commit}/extensions/${lang}-language-features/server/dist/node/${file}`;
   const res = await fetch(url);
   if (!res.ok) throw new Error(`Failed to download ${file}: ${res.status} ${res.statusText}`);
-  await Bun.write(join('dist', file), res);
+  await fs.writeFile(join('dist', file), await res.bytes());
 }
 
 console.log(`Downloading VS Code ESLint language server (${upstream['vscode-eslint']})...`);
@@ -83,13 +113,13 @@ console.log(`Downloading VS Code ESLint language server (${upstream['vscode-esli
   const eslintUrl = `https://dbaeumer.vscode-unpkg.net/dbaeumer/vscode-eslint/${upstream['vscode-eslint']}/extension/server/out/eslintServer.js`;
   const eslintRes = await fetch(eslintUrl);
   if (!eslintRes.ok) throw new Error(`Failed to download ESLint: ${eslintRes.status} ${eslintRes.statusText}`);
-  await Bun.write(join('dist', 'eslintServer.cjs'), eslintRes);
+  await fs.writeFile(join('dist', 'eslintServer.cjs'), await eslintRes.bytes());
 }
 
 console.log('Patching VS Code HTML language server...');
 {
   const htmlPath = join('dist', 'htmlServerMain.js');
-  let code = await Bun.file(htmlPath).text();
+  let code = await fs.readFile(htmlPath, 'utf8');
 
   code = `import { fileURLToPath as ___fileURLToPath } from 'node:url';\nimport { dirname as ___dirname } from 'node:path';\n${code}`;
 
@@ -120,33 +150,31 @@ console.log('Patching VS Code HTML language server...');
     '?.["js/ts"]?.implicitProjectConfig?.strictNullChecks',
   );
 
-  await Bun.write(htmlPath, code);
+  await fs.writeFile(htmlPath, code);
 }
 
 console.log('Patching VS Code CSS language server...');
 {
   const cssPath = join('dist', 'cssServerMain.js');
-  let code = await Bun.file(cssPath).text();
+  let code = await fs.readFile(cssPath, 'utf8');
 
   // Null from workspace/configuration bypasses the ={} default and crashes getSetting on validProperties.
   code = patch(code, /constructor\((\w+)=\{\}\)\{this\.conf=\1\}/, 'constructor($1={}){this.conf=$1??{}}');
 
-  await Bun.write(cssPath, code);
+  await fs.writeFile(cssPath, code);
 }
 
 console.log('Checking imports in extracted files...');
 {
-  const transpiler = new Bun.Transpiler({ loader: 'js' });
-
-  for await (const file of new Bun.Glob('**/*.{js,cjs}').scan('dist')) {
+  for await (const file of fs.glob('**/*.{js,cjs}', { cwd: 'dist' })) {
     const filePath = join('dist', file);
-    const { imports } = transpiler.scan(await Bun.file(filePath).text());
+    const imports = scanImports(file, await fs.readFile(filePath, 'utf8'));
 
     for (const imp of imports) {
       try {
-        import.meta.resolve(imp.path);
+        import.meta.resolve(imp);
       } catch {
-        throw new Error(`Cannot resolve import '${imp.path}' in ${file}`);
+        throw new Error(`Cannot resolve import '${imp}' in ${file}`);
       }
     }
   }

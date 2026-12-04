@@ -1,7 +1,7 @@
 {
   "vscode": {
-    "version": "1.138.0",
-    "commit": "7debcd0e2acdea1c52de81bf9ee1620444407dda"
+    "version": "1.149.0",
+    "commit": "fd90a6deb021003d28f232fd2199a70348aa3d28"
   },
   "vscode-eslint": "3.0.34"
 }
